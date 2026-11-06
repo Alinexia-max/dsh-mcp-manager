@@ -210,6 +210,8 @@ const DICT: Record<string, Record<string, string>> = {
     "field.timeout.hint": "留空使用默认 60000",
     "form.create": "添加 MCP 服务器",
     "form.edit": "编辑 MCP 服务器",
+    "form.section.advanced": "高级设置",
+    "form.advancedHint": "超时、指令上限与自动重连",
     "form.secretNote": "已保存的密钥显示为 ***；保持不变就继续保留 ***。",
     "transport.stdio": "stdio（本地进程）",
     "transport.http": "streamable-http（远程）",
@@ -317,6 +319,8 @@ const DICT: Record<string, Record<string, string>> = {
     "field.timeout.hint": "Leave empty to use the 60000 default",
     "form.create": "Add MCP server",
     "form.edit": "Edit MCP server",
+    "form.section.advanced": "Advanced",
+    "form.advancedHint": "Timeout, instructions limit and reconnect",
     "form.secretNote": "Stored secrets show as ***; keep *** to leave them unchanged.",
     "transport.stdio": "stdio (local process)",
     "transport.http": "streamable-http (remote)",
@@ -748,14 +752,36 @@ function ServerForm(props: {
   const { t } = props;
   const [draft, setDraft] = React.useState<Draft>(props.initial);
   const [localError, setLocalError] = React.useState<string | null>(null);
+  // 高级项默认折叠，弹窗高度可控；已有自定义值或校验失败时自动展开，免得报错指向看不见的输入框。
+  const [advancedOpen, setAdvancedOpen] = React.useState<boolean>(() => {
+    const start = props.initial;
+    return [
+      start.toolCallTimeoutMs,
+      start.maxInstructionBytes,
+      start.reconnectInitialDelayMs,
+      start.reconnectMaxDelayMs,
+      start.reconnectMaxAttempts,
+    ].some((value) => value !== "");
+  });
 
   function update(key: keyof Draft, value: string | boolean): void {
     setDraft(Object.assign({}, draft, { [key]: value }) as Draft);
   }
 
+  /** 这些报错对应的输入框都收在折叠的高级设置里。 */
+  function isAdvancedError(message: string): boolean {
+    return (
+      message === t("error.timeout") ||
+      message === t("error.instructionBytes") ||
+      message === t("error.reconnect") ||
+      message === t("error.reconnectAttempts")
+    );
+  }
+
   function submit(): void {
     const invalid = validate(draft, t);
     if (invalid !== null) {
+      if (isAdvancedError(invalid)) setAdvancedOpen(true);
       setLocalError(invalid);
       return;
     }
@@ -775,180 +801,172 @@ function ServerForm(props: {
       label,
     );
 
+  const textInput = (key: keyof Draft, placeholder?: string) =>
+    h(Input, {
+      value: String(draft[key] ?? ""),
+      placeholder,
+      onChange: (event: React.ChangeEvent<HTMLInputElement>) => update(key, event.target.value),
+    });
+
+  const numberInput = (key: keyof Draft, disabled = false) =>
+    h(Input, {
+      value: String(draft[key] ?? ""),
+      inputMode: "numeric",
+      disabled,
+      onChange: (event: React.ChangeEvent<HTMLInputElement>) => update(key, event.target.value),
+    });
+
   return h(Modal, {
     open: true,
     onClose: props.onClose,
     title: props.initial.id === null ? t("form.create") : t("form.edit"),
     closeLabel: t("btn.close"),
+    // 加宽卡片并让正文单独滚动，再长的表单也能按到底部的取消/保存。
+    className: "dsmm-wide-dialog",
+    contentClassName: "dsmm-dialog-content",
     children: h(
       "div",
       { className: "dsmm-form" },
+      // 传输方式独占一行：两个长标签在窄列里会折行，整行放得下。
+      h(
+        Field,
+        { label: t("field.transport") },
+        h(
+          "div",
+          { className: "dsmm-segmented" },
+          transportButton("stdio", t("transport.stdio")),
+          transportButton("streamable-http", t("transport.http")),
+        ),
+      ),
       h(
         "div",
         { className: "dsmm-form-grid" },
         h(
           Field,
           { label: t("field.serverName"), hint: t("field.serverName.hint") },
-          h(Input, {
-            value: draft.serverName,
-            placeholder: "demo",
-            onChange: (event: React.ChangeEvent<HTMLInputElement>) => update("serverName", event.target.value),
-          }),
+          textInput("serverName", "demo"),
         ),
-        h(
-          Field,
-          { label: t("field.transport") },
-          h(
-            "div",
-            { className: "dsmm-segmented" },
-            transportButton("stdio", t("transport.stdio")),
-            transportButton("streamable-http", t("transport.http")),
-          ),
-        ),
+        draft.transport === "stdio"
+          ? h(
+              Field,
+              { label: t("field.command"), hint: t("field.command.hint") },
+              textInput("command", "npx"),
+            )
+          : h(Field, { label: t("field.url"), hint: t("field.url.hint") }, textInput("url", "http://127.0.0.1:3000/mcp")),
       ),
       draft.transport === "stdio"
         ? h(
             React.Fragment,
             null,
+            // 路径通常很长，独占一行更实用。
+            h(Field, { label: t("field.cwd") }, textInput("cwd")),
             h(
-              Field,
-              { label: t("field.command"), hint: t("field.command.hint") },
-              h(Input, {
-                value: draft.command,
-                placeholder: "npx",
-                onChange: (event: React.ChangeEvent<HTMLInputElement>) => update("command", event.target.value),
-              }),
-            ),
-            h(
-              Field,
-              { label: t("field.args"), hint: t("field.args.hint") },
-              h("textarea", {
-                className: "dsmm-textarea",
-                rows: 3,
-                value: draft.args,
-                placeholder: "-y\n@modelcontextprotocol/server-everything",
-                onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => update("args", event.target.value),
-              }),
-            ),
-            h(
-              Field,
-              { label: t("field.env"), hint: t("field.env.hint") },
-              h("textarea", {
-                className: "dsmm-textarea",
-                rows: 3,
-                value: draft.env,
-                placeholder: "GITHUB_TOKEN=***",
-                onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => update("env", event.target.value),
-              }),
-            ),
-            h(
-              Field,
-              { label: t("field.cwd") },
-              h(Input, {
-                value: draft.cwd,
-                onChange: (event: React.ChangeEvent<HTMLInputElement>) => update("cwd", event.target.value),
-              }),
+              "div",
+              { className: "dsmm-form-grid" },
+              h(
+                Field,
+                { label: t("field.args"), hint: t("field.args.hint") },
+                h("textarea", {
+                  className: "dsmm-textarea",
+                  rows: 4,
+                  value: draft.args,
+                  placeholder: "-y\n@modelcontextprotocol/server-everything",
+                  onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => update("args", event.target.value),
+                }),
+              ),
+              h(
+                Field,
+                { label: t("field.env"), hint: t("field.env.hint") },
+                h("textarea", {
+                  className: "dsmm-textarea",
+                  rows: 4,
+                  value: draft.env,
+                  placeholder: "GITHUB_TOKEN=***",
+                  onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => update("env", event.target.value),
+                }),
+              ),
             ),
           )
         : h(
-            React.Fragment,
-            null,
-            h(
-              Field,
-              { label: t("field.url"), hint: t("field.url.hint") },
-              h(Input, {
-                value: draft.url,
-                placeholder: "http://127.0.0.1:3000/mcp",
-                onChange: (event: React.ChangeEvent<HTMLInputElement>) => update("url", event.target.value),
-              }),
-            ),
-            h(
-              Field,
-              { label: t("field.headers"), hint: t("field.headers.hint") },
-              h("textarea", {
-                className: "dsmm-textarea",
-                rows: 3,
-                value: draft.headers,
-                placeholder: "Authorization=Bearer ***",
-                onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => update("headers", event.target.value),
-              }),
-            ),
+            Field,
+            { label: t("field.headers"), hint: t("field.headers.hint") },
+            h("textarea", {
+              className: "dsmm-textarea",
+              rows: 4,
+              value: draft.headers,
+              placeholder: "Authorization=Bearer ***",
+              onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => update("headers", event.target.value),
+            }),
           ),
       h(
-        "div",
-        { className: "dsmm-form-grid" },
+        "details",
+        {
+          className: "dsmm-details",
+          open: advancedOpen,
+          onToggle: (event: React.SyntheticEvent<HTMLDetailsElement>) =>
+            setAdvancedOpen(event.currentTarget.open),
+        },
         h(
-          Field,
-          { label: t("field.timeout"), hint: t("field.timeout.hint") },
-          h(Input, {
-            value: draft.toolCallTimeoutMs,
-            inputMode: "numeric",
-            onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
-              update("toolCallTimeoutMs", event.target.value),
-          }),
+          "summary",
+          { className: "dsmm-details-summary" },
+          h("span", { className: "dsmm-details-title" }, t("form.section.advanced")),
+          h("span", { className: "dsmm-details-hint" }, t("form.advancedHint")),
         ),
         h(
-          Field,
-          { label: t("field.instructionBytes"), hint: t("field.instructionBytes.hint") },
-          h(Input, {
-            value: draft.maxInstructionBytes,
-            inputMode: "numeric",
-            onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
-              update("maxInstructionBytes", event.target.value),
-          }),
-        ),
-      ),
-      h("div", { className: "dsmm-subhead" }, t("field.reconnect")),
-      h(
-        "div",
-        { className: "dsmm-form-grid" },
-        h(
-          Field,
-          { label: t("field.reconnectEnabled"), hint: t("field.reconnect.hint") },
+          "div",
+          { className: "dsmm-details-body" },
           h(
             "div",
-            { className: "dsmm-segmented" },
+            { className: "dsmm-form-grid" },
             h(
-              Button,
-              {
-                variant: draft.reconnectEnabled ? "primary" : "ghost",
-                size: "sm",
-                disabled: props.busy,
-                onClick: () => update("reconnectEnabled", !draft.reconnectEnabled),
-              },
-              draft.reconnectEnabled ? t("btn.on") : t("btn.off"),
+              Field,
+              { label: t("field.timeout"), hint: t("field.timeout.hint") },
+              numberInput("toolCallTimeoutMs"),
+            ),
+            h(
+              Field,
+              { label: t("field.instructionBytes"), hint: t("field.instructionBytes.hint") },
+              numberInput("maxInstructionBytes"),
             ),
           ),
-        ),
-        h(
-          Field,
-          { label: t("field.reconnectInitial") },
-          h(Input, {
-            value: draft.reconnectInitialDelayMs,
-            inputMode: "numeric",
-            onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
-              update("reconnectInitialDelayMs", event.target.value),
-          }),
-        ),
-        h(
-          Field,
-          { label: t("field.reconnectMax") },
-          h(Input, {
-            value: draft.reconnectMaxDelayMs,
-            inputMode: "numeric",
-            onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
-              update("reconnectMaxDelayMs", event.target.value),
-          }),
-        ),
-        h(
-          Field,
-          { label: t("field.reconnectAttempts") },
-          h(Input, {
-            value: draft.reconnectMaxAttempts,
-            inputMode: "numeric",
-            onChange: (event: React.ChangeEvent<HTMLInputElement>) =>
-              update("reconnectMaxAttempts", event.target.value),
-          }),
+          h("div", { className: "dsmm-subhead" }, t("field.reconnect")),
+          h(
+            "div",
+            { className: "dsmm-form-grid" },
+            h(
+              Field,
+              { label: t("field.reconnectEnabled"), hint: t("field.reconnect.hint") },
+              h(
+                "div",
+                { className: "dsmm-segmented" },
+                h(
+                  Button,
+                  {
+                    variant: draft.reconnectEnabled ? "primary" : "ghost",
+                    size: "sm",
+                    disabled: props.busy,
+                    onClick: () => update("reconnectEnabled", !draft.reconnectEnabled),
+                  },
+                  draft.reconnectEnabled ? t("btn.on") : t("btn.off"),
+                ),
+              ),
+            ),
+          ),
+          h(
+            "div",
+            { className: "dsmm-form-grid" },
+            h(
+              Field,
+              { label: t("field.reconnectInitial") },
+              numberInput("reconnectInitialDelayMs", !draft.reconnectEnabled),
+            ),
+            h(Field, { label: t("field.reconnectMax") }, numberInput("reconnectMaxDelayMs", !draft.reconnectEnabled)),
+            h(
+              Field,
+              { label: t("field.reconnectAttempts") },
+              numberInput("reconnectMaxAttempts", !draft.reconnectEnabled),
+            ),
+          ),
         ),
       ),
       h("p", { className: "dsmm-note" }, t("form.secretNote")),
@@ -977,6 +995,8 @@ function ImportJsonDialog(props: {
     onClose: props.onClose,
     title: t("importJson.title"),
     closeLabel: t("btn.close"),
+    className: "dsmm-wide-dialog",
+    contentClassName: "dsmm-dialog-content",
     children: h(
       "div",
       { className: "dsmm-form" },
@@ -1602,6 +1622,23 @@ const CSS = `
 .dsmm-foot{margin:0;font-size:11px;color:var(--dsw-alias-label-tertiary,#9a9a9a);word-break:break-all}
 .dsmm-form{display:flex;flex-direction:column;gap:12px}
 .dsmm-form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
+/* 设置弹窗：加宽卡片，高度跟着宿主遮罩的 padding box 走（max-height:100%），
+   正文自己滚动，底部取消/保存始终留在视野里。 */
+.dsmm-wide-dialog.dsmm-wide-dialog{width:min(640px,100%);max-height:100%}
+.dsmm-wide-dialog>.dsmm-dialog-content{flex:1 1 auto;min-height:0;overflow:hidden}
+.dsmm-wide-dialog>div:last-child{flex:none}
+.dsmm-dialog-content>div:first-child{flex:none}
+.dsmm-dialog-content>div:last-child{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain}
+.dsmm-details{border:0.5px solid var(--dsw-alias-border-l1,#2f2f2f);border-radius:var(--dsw-radius-md,10px);background:var(--dsw-alias-bg-layer-1,#1c1c1c);overflow:hidden}
+.dsmm-details-summary{display:flex;align-items:center;gap:8px;padding:10px 12px;min-width:0;font-size:12px;cursor:pointer;user-select:none;list-style:none;color:var(--dsw-alias-label-secondary,#b8b8b8)}
+.dsmm-details-summary::-webkit-details-marker{display:none}
+.dsmm-details-summary::before{content:"▸";flex:none;font-size:11px;line-height:1;color:var(--dsw-alias-label-tertiary,#9a9a9a)}
+.dsmm-details[open]>.dsmm-details-summary::before{content:"▾"}
+.dsmm-details-summary:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(255,255,255,.04))}
+.dsmm-details-summary:focus-visible{outline:var(--dsw-focus-ring-width,1px) solid var(--dsw-focus-ring-color,var(--dsw-alias-brand-primary,#4f8cff));outline-offset:-1px}
+.dsmm-details-title{flex:none;font-weight:600;color:var(--dsw-alias-label-primary,#e6e6e6)}
+.dsmm-details-hint{min-width:0;font-size:11px;color:var(--dsw-alias-label-tertiary,#9a9a9a);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dsmm-details-body{display:flex;flex-direction:column;gap:12px;padding:12px;border-top:0.5px solid var(--dsw-alias-border-l1,#2f2f2f)}
 .dsmm-field{display:flex;flex-direction:column;gap:4px;min-width:0}
 .dsmm-field-label{font-size:12px;font-weight:500;color:var(--dsw-alias-label-primary,#e6e6e6)}
 .dsmm-subhead{margin-top:4px;font-size:12px;font-weight:600;color:var(--dsw-alias-label-secondary,#b8b8b8)}
@@ -1610,7 +1647,7 @@ const CSS = `
 .dsmm-textarea{width:100%;box-sizing:border-box;padding:8px 10px;font-size:12px;line-height:1.5;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--dsw-alias-label-primary,#e6e6e6);background:var(--dsw-alias-bg-layer-1,#1c1c1c);border:0.5px solid var(--dsw-alias-border-l2,#3a3a3a);border-radius:var(--dsw-radius-sm,8px);resize:vertical}
 .dsmm-textarea:focus-visible{outline:var(--dsw-focus-ring-width,1px) solid var(--dsw-focus-ring-color,var(--dsw-alias-brand-primary,#4f8cff));outline-offset:1px}
 .dsmm-note{margin:0;font-size:11px;line-height:1.5;color:var(--dsw-alias-label-tertiary,#9a9a9a)}
-.dsmm-form-footer{display:flex;justify-content:flex-end;gap:8px}
+.dsmm-form-footer{display:flex;justify-content:flex-end;gap:8px;padding-top:12px;border-top:0.5px solid var(--dsw-alias-border-l1,#2f2f2f)}
 .dsmm-tools{display:flex;flex-direction:column;gap:8px}
 .dsmm-tools-count{font-size:11px;color:var(--dsw-alias-label-tertiary,#9a9a9a)}
 .dsmm-tool-list{display:flex;flex-direction:column;gap:8px;max-height:44vh;overflow:auto}
