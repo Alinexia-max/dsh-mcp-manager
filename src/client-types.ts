@@ -109,6 +109,37 @@ export interface UpdateInfo {
   source: "release" | "package" | "none";
   url: string;
   publishedAt: string | null;
+  /** 按当前 profile 的安装形态算出的升级命令。 */
+  upgrade?: UpgradeHint;
+}
+
+/** 升级路径；界面按它挑一条说明文案。 */
+export type UpgradeMode = "git" | "package" | "path" | "unknown";
+
+export interface UpgradeHint {
+  profile: string | null;
+  mode: UpgradeMode;
+  installSpec: string | null;
+  /** 逐行可执行的命令；面板只负责显示与复制。 */
+  commands: string[];
+}
+
+/** `POST /probe` 的应答：一次临时握手的结论，不含任何密钥。 */
+export interface ProbeTool {
+  name: string;
+  description: string;
+}
+
+export interface ProbeResult {
+  transport: Transport;
+  latencyMs: number;
+  protocolVersion: string | null;
+  serverName: string | null;
+  serverVersion: string | null;
+  instructionsBytes: number | null;
+  tools: ProbeTool[];
+  hasMore: boolean;
+  warnings: string[];
 }
 
 export interface ClientContext {

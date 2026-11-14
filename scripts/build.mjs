@@ -27,7 +27,14 @@ async function exists(path) {
 
 try {
   await build({
-    entryPoints: ["src/index.ts", "src/servers.ts", "src/store.ts", "src/discovery.ts"],
+    entryPoints: [
+      "src/index.ts",
+      "src/servers.ts",
+      "src/store.ts",
+      "src/discovery.ts",
+      "src/probe.ts",
+      "src/upgrade.ts",
+    ],
     outdir: stagingDirectory,
     outbase: "src",
     bundle: false,

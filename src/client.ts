@@ -8,6 +8,7 @@ import type {
   ImportJsonResult,
   ManagerState,
   Phase,
+  ProbeResult,
   SectionProps,
   ServerView,
   SourceGroup,
@@ -161,6 +162,13 @@ const DICT: Record<string, Record<string, string>> = {
     "update.open": "查看",
     "update.offline": "连不上 GitHub，稍后再试",
     "update.failed": "检查更新失败：{reason}",
+    "update.copyCommand": "复制升级命令",
+    "update.copied": "已复制",
+    "update.afterUpgrade": "执行后重启 DSH 生效。",
+    "update.upgrade.git": "当前以本地 git 目录安装：拉取源码后重新构建。",
+    "update.upgrade.path": "当前以本地目录安装：更新该目录内容后重启 DSH。",
+    "update.upgrade.package": "重新安装最新版本后重启 DSH。",
+    "update.upgrade.unknown": "按下列命令重装后重启 DSH。",
     "toolbar.source": "来源",
     "toolbar.sourceAll": "全部来源",
     "toolbar.phase": "状态",
@@ -213,6 +221,12 @@ const DICT: Record<string, Record<string, string>> = {
     "form.section.advanced": "高级设置",
     "form.advancedHint": "超时、指令上限与自动重连",
     "form.secretNote": "已保存的密钥显示为 ***；保持不变就继续保留 ***。",
+    "btn.probe": "试连",
+    "probe.busy": "正在试连…",
+    "probe.ok": "连接成功 · {ms}ms · {count} 个工具",
+    "probe.failed": "试连失败：{reason}",
+    "probe.noTools": "服务器没有公布工具",
+    "probe.more": "仅显示前 {count} 个工具",
     "transport.stdio": "stdio（本地进程）",
     "transport.http": "streamable-http（远程）",
     "tools.title": "工具 · {name}",
@@ -270,6 +284,13 @@ const DICT: Record<string, Record<string, string>> = {
     "update.open": "View",
     "update.offline": "Cannot reach GitHub, try again later",
     "update.failed": "Update check failed: {reason}",
+    "update.copyCommand": "Copy upgrade command",
+    "update.copied": "Copied",
+    "update.afterUpgrade": "Restart DSH afterwards to take effect.",
+    "update.upgrade.git": "Installed as a local git checkout: pull, then rebuild.",
+    "update.upgrade.path": "Installed from a local directory: update it, then restart DSH.",
+    "update.upgrade.package": "Reinstall the latest version, then restart DSH.",
+    "update.upgrade.unknown": "Reinstall with the command below, then restart DSH.",
     "toolbar.source": "Source",
     "toolbar.sourceAll": "All sources",
     "toolbar.phase": "Status",
@@ -322,6 +343,12 @@ const DICT: Record<string, Record<string, string>> = {
     "form.section.advanced": "Advanced",
     "form.advancedHint": "Timeout, instructions limit and reconnect",
     "form.secretNote": "Stored secrets show as ***; keep *** to leave them unchanged.",
+    "btn.probe": "Test",
+    "probe.busy": "Testing…",
+    "probe.ok": "Connected · {ms}ms · {count} tools",
+    "probe.failed": "Test failed: {reason}",
+    "probe.noTools": "The server published no tools",
+    "probe.more": "Showing the first {count} tools only",
     "transport.stdio": "stdio (local process)",
     "transport.http": "streamable-http (remote)",
     "tools.title": "Tools · {name}",
@@ -534,6 +561,25 @@ function payloadFrom(draft: Draft): Record<string, unknown> {
   return payload;
 }
 
+/**
+ * 试连只关心“怎么连”：服务器名可以还没想好，因此不复用 payloadFrom；
+ * `id` 带上是为了让 Host 用盘上的值还原 `***` 掩码。
+ */
+function probePayloadFrom(draft: Draft): Record<string, unknown> {
+  const payload: Record<string, unknown> = { transport: draft.transport };
+  if (draft.id !== null) payload.id = draft.id;
+  if (draft.transport === "stdio") {
+    payload.command = draft.command.trim();
+    payload.args = textToLines(draft.args);
+    payload.env = textToPairs(draft.env);
+    if (draft.cwd.trim() !== "") payload.cwd = draft.cwd.trim();
+  } else {
+    payload.url = draft.url.trim();
+    payload.headers = textToPairs(draft.headers);
+  }
+  return payload;
+}
+
 function validate(draft: Draft, t: Translate): string | null {
   const serverName = draft.serverName.trim();
   if (serverName === "") return t("error.serverName");
@@ -742,6 +788,19 @@ function ServerRow(props: {
   );
 }
 
+/** 试连成功后的补充信息：服务器自报身份、无工具提示、以及 Host 的告警（掩码未填等）。 */
+function probeDetail(result: ProbeResult, t: Translate): string {
+  const parts: string[] = [];
+  const identity = [result.serverName, result.serverVersion]
+    .filter((item): item is string => typeof item === "string" && item !== "")
+    .join(" ");
+  if (identity !== "") parts.push(identity);
+  if (result.tools.length === 0) parts.push(t("probe.noTools"));
+  if (result.hasMore) parts.push(format(t("probe.more"), { count: result.tools.length }));
+  parts.push(...result.warnings);
+  return parts.join(" · ");
+}
+
 function ServerForm(props: {
   initial: Draft;
   t: Translate;
@@ -763,6 +822,17 @@ function ServerForm(props: {
       start.reconnectMaxAttempts,
     ].some((value) => value !== "");
   });
+  // 试连结果只属于本次编辑，关掉表单就丢；不影响已保存的状态。
+  const [probe, setProbe] = React.useState<{ tone: "busy" | "ok" | "error"; text: string; detail?: string } | null>(null);
+  const [probing, setProbing] = React.useState(false);
+  const alive = React.useRef(true);
+
+  React.useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
 
   function update(key: keyof Draft, value: string | boolean): void {
     setDraft(Object.assign({}, draft, { [key]: value }) as Draft);
@@ -787,6 +857,37 @@ function ServerForm(props: {
     }
     setLocalError(null);
     props.onSubmit(draft);
+  }
+
+  /** 试连不校验名称：用户常常先试通再起名；只挡“根本没法连”的情况。 */
+  function runProbe(): void {
+    if (draft.transport === "stdio" && draft.command.trim() === "") {
+      setProbe({ tone: "error", text: t("error.command") });
+      return;
+    }
+    if (draft.transport === "streamable-http" && !/^https?:\/\/\S+$/i.test(draft.url.trim())) {
+      setProbe({ tone: "error", text: t("error.url") });
+      return;
+    }
+    setProbing(true);
+    setProbe({ tone: "busy", text: t("probe.busy") });
+    postJson<ProbeResult>("/probe", probePayloadFrom(draft))
+      .then((result) => {
+        if (!alive.current) return;
+        const detail = probeDetail(result, t);
+        setProbe({
+          tone: "ok",
+          text: format(t("probe.ok"), { ms: result.latencyMs, count: result.tools.length }),
+          ...(detail === "" ? {} : { detail }),
+        });
+      })
+      .catch((caught: unknown) => {
+        if (!alive.current) return;
+        setProbe({ tone: "error", text: format(t("probe.failed"), { reason: messageOf(caught) }) });
+      })
+      .then(() => {
+        if (alive.current) setProbing(false);
+      });
   }
 
   const transportButton = (value: Transport, label: string) =>
@@ -975,8 +1076,32 @@ function ServerForm(props: {
     footer: h(
       "div",
       { className: "dsmm-form-footer" },
-      h(Button, { variant: "ghost", onClick: props.onClose, disabled: props.busy }, t("btn.cancel")),
-      h(Button, { variant: "primary", onClick: submit, disabled: props.busy }, t("btn.save")),
+      // 结果紧跟按钮放在底栏：正文可能已经滚到别处，底栏永远是可见的。
+      h(
+        "div",
+        { className: "dsmm-footer-lead" },
+        h(
+          Button,
+          { variant: "ghost", size: "sm", onClick: runProbe, disabled: props.busy || probing },
+          probing ? t("probe.busy") : t("btn.probe"),
+        ),
+        probe === null
+          ? null
+          : h(
+              "div",
+              { className: "dsmm-probe", "data-tone": probe.tone, role: "status" },
+              h("span", null, probe.text),
+              probe.detail === undefined || probe.detail === ""
+                ? null
+                : h("span", { className: "dsmm-probe-detail" }, probe.detail),
+            ),
+      ),
+      h(
+        "div",
+        { className: "dsmm-footer-actions" },
+        h(Button, { variant: "ghost", onClick: props.onClose, disabled: props.busy }, t("btn.cancel")),
+        h(Button, { variant: "primary", onClick: submit, disabled: props.busy }, t("btn.save")),
+      ),
     ),
   });
 }
@@ -1110,11 +1235,13 @@ function ToolsDialog(props: {
   });
 }
 
-/** 检查更新在标题区下方给出的一行反馈。 */
+/** 检查更新在标题区下方给出的一行反馈；有新版本时附上可复制的升级命令。 */
 interface UpdateNote {
   tone: "busy" | "ok" | "new" | "warn";
   text: string;
   url?: string;
+  commands?: string[];
+  hint?: string;
 }
 
 function Section(props: SectionProps): React.ReactElement {
@@ -1131,6 +1258,7 @@ function Section(props: SectionProps): React.ReactElement {
   // 记录“已展开”的分组；默认空对象即全部分组折叠，只显示来源与配置文件路径。
   const [expanded, setExpanded] = React.useState<Record<string, boolean>>({});
   const [update, setUpdate] = React.useState<UpdateNote | null>(null);
+  const [copiedUpdate, setCopiedUpdate] = React.useState(false);
   const [importText, setImportText] = React.useState<string | null>(null);
   const [importResult, setImportResult] = React.useState<ImportJsonResult | null>(null);
   const alive = React.useRef(true);
@@ -1199,6 +1327,7 @@ function Section(props: SectionProps): React.ReactElement {
 
   function checkUpdate(): void {
     if (update !== null && update.tone === "busy") return;
+    setCopiedUpdate(false);
     setUpdate({ tone: "busy", text: t("update.checking") });
     request<UpdateInfo>("/update?refresh=1")
       .then((info) => {
@@ -1211,16 +1340,41 @@ function Section(props: SectionProps): React.ReactElement {
           setUpdate({ tone: "ok", text: format(t("update.latest"), { version: __DSMM_VERSION__ }) });
           return;
         }
+        const commands = info.upgrade?.commands ?? [];
         setUpdate({
           tone: "new",
           text: format(t("update.available"), { version: info.latestVersion }),
           url: info.url,
+          // 命令由 Host 按 profile 的安装形态算好，面板不拼也不执行。
+          ...(commands.length === 0
+            ? {}
+            : { commands, hint: t(`update.upgrade.${info.upgrade?.mode ?? "unknown"}`) }),
         });
       })
       .catch((caught: unknown) => {
         if (alive.current) setUpdate({ tone: "warn", text: format(t("update.failed"), { reason: messageOf(caught) }) });
       });
   }
+
+  /** 面板只复制命令，不执行：升级动作留在用户终端里，权限与可见性都更清楚。 */
+  function copyUpgradeCommand(commands: string[]): void {
+    if (typeof navigator === "undefined") return;
+    const clipboard = navigator.clipboard as Clipboard | undefined;
+    if (clipboard === undefined) return;
+    clipboard.writeText(commands.join("\n")).then(
+      () => {
+        if (alive.current) setCopiedUpdate(true);
+      },
+      () => undefined,
+    );
+  }
+
+  // 「已复制」只停留两秒，避免一直挂在标题下面。
+  React.useEffect(() => {
+    if (!copiedUpdate) return;
+    const timer = setTimeout(() => setCopiedUpdate(false), 2000);
+    return () => clearTimeout(timer);
+  }, [copiedUpdate]);
 
   function submit(draftValue: Draft): void {
     const payload = payloadFrom(draftValue);
@@ -1264,6 +1418,8 @@ function Section(props: SectionProps): React.ReactElement {
   // 来源文件可能被删掉，这时下拉框里残留的值要退回「全部来源」。
   const knownSources = new Set<string>(groups.map((group) => group.id));
   const activeSource: SourceId | "all" = sourceFilter !== "all" && !knownSources.has(sourceFilter) ? "all" : sourceFilter;
+  // 升级命令是只读快照：复制按钮与命令块共用同一份，免得闭包里反复判空。
+  const upgradeCommands = update?.commands ?? [];
 
   const row = (server: ServerView) =>
     server.origin !== "dsh"
@@ -1401,15 +1557,38 @@ function Section(props: SectionProps): React.ReactElement {
           update === null
             ? null
             : h(
-                "p",
-                { className: "dsmm-update", "data-tone": update.tone, role: "status" },
-                update.text,
-                update.url === undefined
+                React.Fragment,
+                null,
+                h(
+                  "div",
+                  { className: "dsmm-update", "data-tone": update.tone, role: "status" },
+                  h("span", null, update.text),
+                  update.url === undefined
+                    ? null
+                    : h(
+                        "a",
+                        { className: "dsmm-update-link", href: update.url, target: "_blank", rel: "noreferrer" },
+                        t("update.open"),
+                      ),
+                  upgradeCommands.length === 0
+                    ? null
+                    : h(
+                        Button,
+                        { variant: "ghost", size: "sm", onClick: () => copyUpgradeCommand(upgradeCommands) },
+                        copiedUpdate ? t("update.copied") : t("update.copyCommand"),
+                      ),
+                ),
+                upgradeCommands.length === 0
                   ? null
                   : h(
-                      "a",
-                      { className: "dsmm-update-link", href: update.url, target: "_blank", rel: "noreferrer" },
-                      t("update.open"),
+                      "div",
+                      { className: "dsmm-upgrade" },
+                      h("pre", { className: "dsmm-upgrade-cmd" }, upgradeCommands.join("\n")),
+                      h(
+                        "span",
+                        { className: "dsmm-upgrade-hint" },
+                        `${update.hint ?? ""} ${t("update.afterUpgrade")}`.trim(),
+                      ),
                     ),
               ),
           importResult === null
@@ -1578,10 +1757,14 @@ const CSS = `
 .dsmm-title{margin:0;font-size:24px;line-height:32px;font-weight:600;letter-spacing:-.4px;white-space:nowrap;color:var(--dsw-alias-label-primary,#eeeeee)}
 .dsmm-version{margin-left:8px;font-size:12px;font-weight:500;line-height:18px;letter-spacing:0;white-space:nowrap;vertical-align:baseline;color:var(--dsw-alias-label-tertiary,#a0a0a0)}
 .dsmm-desc{margin:12px 0 0;font-size:14px;line-height:22px;color:var(--dsw-alias-label-tertiary,#a0a0a0)}
-.dsmm-update{margin:8px 0 0;display:flex;align-items:center;gap:8px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary,#a0a0a0)}
+.dsmm-update{margin:8px 0 0;display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary,#a0a0a0)}
 .dsmm-update[data-tone="new"]{color:var(--dsw-alias-brand-primary,#4f8cff)}
 .dsmm-update[data-tone="warn"]{color:var(--dsw-alias-state-error-primary,#e5534b)}
 .dsmm-update-link{color:inherit;text-decoration:underline;text-underline-offset:2px}
+/* 升级命令：等宽、可换行，复制与阅读都按终端里的样子来。 */
+.dsmm-upgrade{display:flex;flex-direction:column;gap:4px;margin-top:6px;max-width:100%}
+.dsmm-upgrade-cmd{margin:0;padding:8px 10px;font-size:11px;line-height:1.6;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-all;color:var(--dsw-alias-label-secondary,#b8b8b8);background:var(--dsw-alias-bg-layer-1,#1c1c1c);border:0.5px solid var(--dsw-alias-border-l1,#2f2f2f);border-radius:var(--dsw-radius-sm,8px)}
+.dsmm-upgrade-hint{font-size:11px;line-height:1.5;color:var(--dsw-alias-label-tertiary,#9a9a9a)}
 .dsmm-header-actions{display:flex;gap:8px;flex-wrap:wrap}
 .dsmm-toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .dsmm-select{height:32px;padding:0 8px;box-sizing:border-box;font-family:inherit;font-size:12px;color:var(--dsw-alias-label-primary,#e6e6e6);background:var(--dsw-alias-bg-layer-1,#1c1c1c);border:0.5px solid var(--dsw-alias-border-l2,#3a3a3a);border-radius:var(--dsw-radius-sm,8px);cursor:pointer}
@@ -1647,7 +1830,14 @@ const CSS = `
 .dsmm-textarea{width:100%;box-sizing:border-box;padding:8px 10px;font-size:12px;line-height:1.5;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--dsw-alias-label-primary,#e6e6e6);background:var(--dsw-alias-bg-layer-1,#1c1c1c);border:0.5px solid var(--dsw-alias-border-l2,#3a3a3a);border-radius:var(--dsw-radius-sm,8px);resize:vertical}
 .dsmm-textarea:focus-visible{outline:var(--dsw-focus-ring-width,1px) solid var(--dsw-focus-ring-color,var(--dsw-alias-brand-primary,#4f8cff));outline-offset:1px}
 .dsmm-note{margin:0;font-size:11px;line-height:1.5;color:var(--dsw-alias-label-tertiary,#9a9a9a)}
-.dsmm-form-footer{display:flex;justify-content:flex-end;gap:8px;padding-top:12px;border-top:0.5px solid var(--dsw-alias-border-l1,#2f2f2f)}
+.dsmm-form-footer{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding-top:12px;border-top:0.5px solid var(--dsw-alias-border-l1,#2f2f2f)}
+.dsmm-footer-lead{display:flex;align-items:center;gap:8px;flex:1 1 auto;min-width:0;margin-right:auto}
+.dsmm-footer-actions{display:flex;flex:none;gap:8px}
+/* 试连结果：成功/失败用色区分，补充信息单独一行小字。 */
+.dsmm-probe{display:flex;flex-direction:column;gap:2px;min-width:0;font-size:11px;line-height:1.5;word-break:break-word;color:var(--dsw-alias-label-tertiary,#9a9a9a)}
+.dsmm-probe[data-tone="ok"]{color:var(--dsw-alias-state-success-primary,#3fb950)}
+.dsmm-probe[data-tone="error"]{color:var(--dsw-alias-state-error-primary,#e5534b)}
+.dsmm-probe-detail{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--dsw-alias-label-tertiary,#9a9a9a)}
 .dsmm-tools{display:flex;flex-direction:column;gap:8px}
 .dsmm-tools-count{font-size:11px;color:var(--dsw-alias-label-tertiary,#9a9a9a)}
 .dsmm-tool-list{display:flex;flex-direction:column;gap:8px;max-height:44vh;overflow:auto}
@@ -1766,3 +1956,5 @@ module.exports.validate = validate;
 module.exports.draftFrom = draftFrom;
 module.exports.filterServers = filterServers;
 module.exports.compareVersions = compareVersions;
+module.exports.probePayloadFrom = probePayloadFrom;
+module.exports.probeDetail = probeDetail;

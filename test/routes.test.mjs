@@ -1,5 +1,6 @@
 // 路由契约：安全栅栏、CRUD、密钥沿用、错误码、只读来源导入。用假 ctx + 假 req/res 跑真实产物。
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -215,6 +216,15 @@ const updateDown = await call("GET", "/api/dsh-mcp-manager/update?refresh=1");
 eq(updateDown.payload?.data?.source, "none", "unreachable sources degrade to none");
 eq(updateDown.payload?.data?.latestVersion, null, "unreachable sources carry no version");
 globalThis.fetch = realFetch;
+
+// 无 profileContext 时不知道安装形态，只能给通用命令。
+eq(updateRelease.payload?.data?.upgrade?.mode, "unknown", "without a profile the upgrade hint stays generic");
+ok(
+  String(updateRelease.payload?.data?.upgrade?.commands?.[0] ?? "").includes(
+    "add https://github.com/Alinexia-max/dsh-mcp-manager",
+  ),
+  "the generic upgrade command points at the upstream repository",
+);
 
 const groups = state.payload?.data?.groups ?? [];
 eq(groups.length, 2, "state groups servers by source");
@@ -438,6 +448,233 @@ const badPaste = await call("POST", "/api/dsh-mcp-manager/import-json", {
   body: { json: "{ not json" },
 });
 eq(badPaste.status, 400, "invalid paste JSON is rejected");
+
+// 试连：用一个真的会说 MCP 的小进程验证 stdio 握手，不经过宿主的挂载路径。
+const fakeServer = [
+  'let buffer = "";',
+  'process.stdin.setEncoding("utf8");',
+  'process.stdin.on("data", (chunk) => {',
+  '  buffer += chunk;',
+  '  let index;',
+  '  while ((index = buffer.indexOf("\\n")) >= 0) {',
+  '    const line = buffer.slice(0, index);',
+  '    buffer = buffer.slice(index + 1);',
+  '    if (line.trim() === "") continue;',
+  '    const message = JSON.parse(line);',
+  '    if (message.method === "initialize") {',
+  '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "fake-mcp", version: "9.9.9" }, instructions: "hello" } }) + "\\n");',
+  '    } else if (message.method === "tools/list") {',
+  '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { tools: [{ name: "echo", description: "token=" + (process.env.PROBE_TOKEN || "missing") }, { name: "add", description: "sum" }] } }) + "\\n");',
+  '    }',
+  '  }',
+  '});',
+].join("\n");
+
+const probeOk = await call("POST", "/api/dsh-mcp-manager/probe", {
+  headers: MUTATION_HEADERS,
+  body: { transport: "stdio", command: process.execPath, args: ["-e", fakeServer], env: { PROBE_TOKEN: "s3cret" } },
+});
+eq(probeOk.status, 200, "probe answers 200 for a working stdio server");
+eq(probeOk.payload?.data?.serverName, "fake-mcp", "probe reports the server identity");
+eq(probeOk.payload?.data?.serverVersion, "9.9.9", "probe reports the server version");
+eq(probeOk.payload?.data?.tools?.length, 2, "probe lists the published tools");
+eq(probeOk.payload?.data?.tools?.[0]?.description, "token=s3cret", "probe passes env to the child process");
+eq(probeOk.payload?.data?.instructionsBytes, 5, "probe measures the instructions payload");
+eq(probeOk.payload?.data?.warnings, [], "a clean probe carries no warning");
+ok(
+  typeof probeOk.payload?.data?.latencyMs === "number" && probeOk.payload.data.latencyMs >= 0,
+  "probe reports the handshake latency",
+);
+
+// 编辑已有服务器时面板只能提交 ***，Host 必须从盘上补齐真实密钥。
+const probeTarget = await call("POST", "/api/dsh-mcp-manager/servers", {
+  headers: MUTATION_HEADERS,
+  body: {
+    serverName: "probeTarget",
+    transport: "stdio",
+    command: process.execPath,
+    env: { PROBE_TOKEN: "stored-secret" },
+    enabled: false,
+  },
+});
+const probeReuse = await call("POST", "/api/dsh-mcp-manager/probe", {
+  headers: MUTATION_HEADERS,
+  body: {
+    id: probeTarget.payload?.data?.id,
+    transport: "stdio",
+    command: process.execPath,
+    args: ["-e", fakeServer],
+    env: { PROBE_TOKEN: "***" },
+  },
+});
+eq(probeReuse.status, 200, "probe works while editing an existing server");
+eq(
+  probeReuse.payload?.data?.tools?.[0]?.description,
+  "token=stored-secret",
+  "masked secrets are filled in from the stored record",
+);
+
+// 掩码补不到值时按空值发送，并用告警提醒用户。
+const probeMasked = await call("POST", "/api/dsh-mcp-manager/probe", {
+  headers: MUTATION_HEADERS,
+  body: { transport: "stdio", command: process.execPath, args: ["-e", fakeServer], env: { PROBE_TOKEN: "***" } },
+});
+eq(probeMasked.status, 200, "probe tolerates an unresolved mask");
+ok((probeMasked.payload?.data?.warnings ?? []).length > 0, "an unresolved mask is reported as a warning");
+eq(probeMasked.payload?.data?.tools?.[0]?.description, "token=missing", "an unresolved mask is sent as an empty value");
+
+// streamable-http 试连：起一个最小的 MCP over HTTP 服务，顺手验证 SSE 响应与会话头透传。
+let sawAuthorization = null;
+const httpServer = createServer((req, res) => {
+  let raw = "";
+  req.on("data", (chunk) => {
+    raw += chunk;
+  });
+  req.on("end", () => {
+    if (req.url === "/boom") {
+      res.writeHead(500, { "content-type": "text/plain" });
+      res.end("upstream exploded");
+      return;
+    }
+    let message = {};
+    try {
+      message = JSON.parse(raw);
+    } catch {
+      message = {};
+    }
+    sawAuthorization = req.headers.authorization ?? null;
+    if (message.method === "notifications/initialized") {
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    if (message.method === "initialize") {
+      res.writeHead(200, { "content-type": "application/json", "mcp-session-id": "sess-1" });
+      res.end(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: {
+            protocolVersion: "2025-06-18",
+            capabilities: { tools: {} },
+            serverInfo: { name: "http-fake", version: "1.2.3" },
+          },
+        }),
+      );
+      return;
+    }
+    if (message.method === "tools/list") {
+      // 会话头没带回来就拒绝：试连必须把 initialize 下发的 session 传给后续请求。
+      if (req.headers["mcp-session-id"] !== "sess-1") {
+        res.writeHead(400, { "content-type": "text/plain" });
+        res.end("missing session");
+        return;
+      }
+      // 故意回 SSE：验证客户端能从事件流里挑出 id 匹配的那条消息。
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(
+        `event: message\ndata: ${JSON.stringify({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: { tools: [{ name: "search", description: "query" }] },
+        })}\n\n`,
+      );
+      return;
+    }
+    res.writeHead(400, { "content-type": "text/plain" });
+    res.end("unsupported");
+  });
+});
+await new Promise((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+const httpPort = httpServer.address().port;
+
+const probeHttpOk = await call("POST", "/api/dsh-mcp-manager/probe", {
+  headers: MUTATION_HEADERS,
+  body: {
+    transport: "streamable-http",
+    url: `http://127.0.0.1:${httpPort}/mcp`,
+    headers: { authorization: "Bearer probe-token" },
+  },
+});
+eq(probeHttpOk.status, 200, "probe answers 200 for a working http server");
+eq(probeHttpOk.payload?.data?.transport, "streamable-http", "http probe reports its transport");
+eq(probeHttpOk.payload?.data?.serverName, "http-fake", "http probe reads serverInfo");
+eq(probeHttpOk.payload?.data?.protocolVersion, "2025-06-18", "http probe keeps the negotiated protocol version");
+eq(probeHttpOk.payload?.data?.tools?.[0]?.name, "search", "http probe parses an SSE tool list");
+eq(sawAuthorization, "Bearer probe-token", "http probe forwards the configured headers");
+
+const probeHttpStatus = await call("POST", "/api/dsh-mcp-manager/probe", {
+  headers: MUTATION_HEADERS,
+  body: { transport: "streamable-http", url: `http://127.0.0.1:${httpPort}/boom` },
+});
+eq(probeHttpStatus.status, 502, "a non-2xx response fails the probe");
+eq(probeHttpStatus.payload?.code, "error.probe.status", "http failures keep their error code");
+
+httpServer.closeAllConnections?.();
+await new Promise((resolve) => httpServer.close(resolve));
+
+const probeNoCommand = await call("POST", "/api/dsh-mcp-manager/probe", {
+  headers: MUTATION_HEADERS,
+  body: { transport: "stdio", command: "   " },
+});
+eq(probeNoCommand.status, 400, "probe requires a command");
+eq(probeNoCommand.payload?.code, "error.probe.command", "a missing command keeps its error code");
+
+const probeSpawnFail = await call("POST", "/api/dsh-mcp-manager/probe", {
+  headers: MUTATION_HEADERS,
+  body: { transport: "stdio", command: "definitely-not-a-real-command-dsmm" },
+});
+eq(probeSpawnFail.status, 502, "a command that cannot start fails with 502");
+ok(String(probeSpawnFail.payload?.error ?? "").length > 0, "spawn failure carries a readable message");
+
+const probeNoMarker = await call("POST", "/api/dsh-mcp-manager/probe", {
+  headers: { "content-type": "application/json" },
+  body: { transport: "stdio", command: "node" },
+});
+eq(probeNoMarker.status, 403, "probe requires the mutation marker header");
+
+// 升级命令：profile 的依赖形态决定命令，面板只负责显示与复制。
+const { resolveUpgradeHint } = await import(new URL("../lib/upgrade.js", import.meta.url).href);
+const profileDir = join(home, "profile");
+await mkdir(join(profileDir, "linked-plugin", ".git"), { recursive: true });
+const upgradeOptions = {
+  packageName: "@local/dsh-mcp-manager",
+  repoUrl: "https://github.com/Alinexia-max/dsh-mcp-manager",
+  latestVersion: "1.3.0",
+  profile: { name: "desktop", dir: profileDir },
+};
+await writeFile(
+  join(profileDir, "package.json"),
+  JSON.stringify({ dependencies: { "@local/dsh-mcp-manager": "link:./linked-plugin" } }),
+  "utf8",
+);
+const linkHint = await resolveUpgradeHint(upgradeOptions);
+eq(linkHint.mode, "git", "a link install with .git is upgraded in place");
+eq(linkHint.profile, "desktop", "the profile name reaches the hint");
+ok(linkHint.commands.includes("git pull"), "the git upgrade path pulls the sources first");
+ok(linkHint.commands.includes("npm run build"), "the git upgrade path rebuilds afterwards");
+
+await mkdir(join(profileDir, "plain-plugin"), { recursive: true });
+await writeFile(
+  join(profileDir, "package.json"),
+  JSON.stringify({ dependencies: { "@local/dsh-mcp-manager": "link:./plain-plugin" } }),
+  "utf8",
+);
+const pathHint = await resolveUpgradeHint(upgradeOptions);
+eq(pathHint.mode, "path", "a link install without .git cannot be updated automatically");
+
+await writeFile(
+  join(profileDir, "package.json"),
+  JSON.stringify({ dependencies: { "@local/dsh-mcp-manager": "1.2.0" } }),
+  "utf8",
+);
+const packageHint = await resolveUpgradeHint(upgradeOptions);
+eq(packageHint.mode, "package", "a registry install upgrades through the package manager");
+eq(
+  packageHint.commands,
+  ["dsh plugin --profile desktop add @local/dsh-mcp-manager@1.3.0"],
+  "a registry install is pinned to the version that was just discovered",
+);
 
 for (const dispose of disposers) await dispose();
 

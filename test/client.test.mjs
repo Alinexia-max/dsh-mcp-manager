@@ -107,6 +107,64 @@ const httpPayload = bundle.payloadFrom(
 eq(httpPayload.url, "https://example.com/mcp", "http payload carries the url");
 ok(!("command" in httpPayload), "http payload has no command");
 
+// 试连负载只描述“怎么连”：名称可以还没填，掩码原样交给 Host 解析。
+const probePayload = bundle.probePayloadFrom(Object.assign({}, validDraft, { env: "TOKEN=abc" }));
+eq(probePayload.transport, "stdio", "probe payload carries the transport");
+eq(probePayload.command, "npx", "probe payload carries the command");
+eq(probePayload.args, ["-y", "pkg"], "probe payload splits args one per line");
+eq(probePayload.env, { TOKEN: "abc" }, "probe payload parses env");
+eq(probePayload.serverName, undefined, "probe payload omits the server name");
+eq(probePayload.id, undefined, "a new draft sends no id");
+
+const probeEditPayload = bundle.probePayloadFrom(Object.assign({}, validDraft, { id: "abc" }));
+eq(probeEditPayload.id, "abc", "editing sends the id so the host can resolve ***");
+
+const probeHttpPayload = bundle.probePayloadFrom(
+  Object.assign({}, blank, {
+    transport: "streamable-http",
+    url: "https://example.com/mcp",
+    headers: "Authorization=***",
+  }),
+);
+eq(probeHttpPayload.url, "https://example.com/mcp", "http probe payload carries the url");
+eq(probeHttpPayload.headers, { Authorization: "***" }, "probe keeps the mask for the host to resolve");
+ok(!("command" in probeHttpPayload), "http probe payload has no command");
+
+const probeDetailText = bundle.probeDetail(
+  {
+    transport: "stdio",
+    latencyMs: 12,
+    protocolVersion: "2024-11-05",
+    serverName: "fake",
+    serverVersion: "1.0.0",
+    instructionsBytes: 5,
+    tools: [{ name: "a", description: "" }],
+    hasMore: false,
+    warnings: ["env.TOKEN 只有掩码"],
+  },
+  (key) => bundle.DICT.zh[key] ?? key,
+);
+eq(probeDetailText, "fake 1.0.0 · env.TOKEN 只有掩码", "probe detail joins identity and warnings");
+ok(
+  bundle
+    .probeDetail(
+      {
+        transport: "stdio",
+        latencyMs: 1,
+        protocolVersion: null,
+        serverName: null,
+        serverVersion: null,
+        instructionsBytes: null,
+        tools: [],
+        hasMore: false,
+        warnings: [],
+      },
+      (key) => bundle.DICT.zh[key] ?? key,
+    )
+    .includes(bundle.DICT.zh["probe.noTools"]),
+  "an empty tool list is called out",
+);
+
 const tunedPayload = bundle.payloadFrom(
   Object.assign({}, validDraft, {
     reconnectInitialDelayMs: "1000",

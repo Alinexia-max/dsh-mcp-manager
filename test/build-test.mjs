@@ -13,7 +13,14 @@ async function ok(condition, message) {
   }
 }
 
-for (const path of ["../src/index.ts", "../src/servers.ts", "../src/store.ts", "../src/client.ts"]) {
+for (const path of [
+  "../src/index.ts",
+  "../src/servers.ts",
+  "../src/store.ts",
+  "../src/probe.ts",
+  "../src/upgrade.ts",
+  "../src/client.ts",
+]) {
   try {
     await access(new URL(path, import.meta.url), constants.R_OK);
     await ok(true, `${path} exists as maintained source`);
@@ -22,7 +29,14 @@ for (const path of ["../src/index.ts", "../src/servers.ts", "../src/store.ts", "
   }
 }
 
-for (const path of ["../lib/index.js", "../lib/servers.js", "../lib/store.js", "../lib/client.js"]) {
+for (const path of [
+  "../lib/index.js",
+  "../lib/servers.js",
+  "../lib/store.js",
+  "../lib/probe.js",
+  "../lib/upgrade.js",
+  "../lib/client.js",
+]) {
   try {
     await access(new URL(path, import.meta.url), constants.R_OK);
     await ok(true, `${path} exists as generated output`);

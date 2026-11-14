@@ -3,7 +3,8 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { CodedError } from "./store.js";
 import { messageOf } from "./store.js";
 import { createSupervisor } from "./servers.js";
-import type { HostContext } from "./host-types.js";
+import type { HostContext, ProfileFacts } from "./host-types.js";
+import { resolveUpgradeHint, type UpgradeHint } from "./upgrade.js";
 
 /** Cordis 插件的诊断名；与 package.json 的 row id 保持一致便于排查。 */
 const name = "mcp-manager";
@@ -17,6 +18,8 @@ const MAX_BODY_BYTES = 64 * 1024;
 /** 插件仓库：检查更新只读它的 release 与 package.json。 */
 const REPO_SLUG = "Alinexia-max/dsh-mcp-manager";
 const REPO_URL = `https://github.com/${REPO_SLUG}`;
+/** 与 package.json 的 name 保持一致：在 profile 依赖里定位本插件的安装形态。 */
+const PACKAGE_NAME = "@local/dsh-mcp-manager";
 /** 一次检查的总预算；各来源共用，避免整串回退把界面卡太久。 */
 const UPDATE_DEADLINE_MS = 12000;
 const UPDATE_MIN_TIMEOUT_MS = 1500;
@@ -34,6 +37,8 @@ export interface UpdateInfo {
   url: string;
   /** release 发布时间，回退来源为 null。 */
   publishedAt: string | null;
+  /** 按 profile 里的安装形态算出的升级命令；界面据此给出「复制升级命令」。 */
+  upgrade?: UpgradeHint;
 }
 
 export interface PluginConfig {
@@ -313,10 +318,34 @@ async function resolveLatestVersion(): Promise<UpdateInfo> {
 
 let updateCache: { at: number; value: UpdateInfo } | null = null;
 
-/** 默认走 5 分钟缓存；用户主动点“检查更新”时带 force 绕过缓存。 */
-async function checkForUpdate(force = false): Promise<UpdateInfo> {
+/** profile 事实只在 profile 模式下存在；Cordis 的服务代理未注册时读取会抛错。 */
+function profileFactsOf(ctx: HostContext): ProfileFacts | undefined {
+  try {
+    const facts = ctx.profileContext;
+    if (facts === null || facts === undefined) return undefined;
+    return {
+      ...(typeof facts.name === "string" ? { name: facts.name } : {}),
+      ...(typeof facts.dir === "string" ? { dir: facts.dir } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 默认走 5 分钟缓存；用户主动点“检查更新”时带 force 绕过缓存。
+ * 升级命令取决于 profile 的安装形态，同一进程内不会变，所以一起进缓存。
+ */
+async function checkForUpdate(profile: ProfileFacts | undefined, force = false): Promise<UpdateInfo> {
   if (!force && updateCache !== null && Date.now() - updateCache.at < UPDATE_CACHE_MS) return updateCache.value;
-  const value = await resolveLatestVersion();
+  const latest = await resolveLatestVersion();
+  const upgrade = await resolveUpgradeHint({
+    packageName: PACKAGE_NAME,
+    repoUrl: REPO_URL,
+    latestVersion: latest.latestVersion,
+    ...(profile === undefined ? {} : { profile }),
+  });
+  const value: UpdateInfo = { ...latest, upgrade };
   updateCache = { at: Date.now(), value };
   return value;
 }
@@ -385,7 +414,7 @@ function apply(ctx: HostContext, config?: PluginConfig): void {
               if (segments.length === 0) return run(res, () => supervisor.state(), headOnly);
               if (segments.length === 1 && segments[0] === "update") {
                 const force = url.searchParams.get("refresh") === "1";
-                return run(res, () => checkForUpdate(force), headOnly);
+                return run(res, () => checkForUpdate(profileFactsOf(ctx), force), headOnly);
               }
               if (segments[0] !== "servers") {
                 notFound(res, path);
@@ -412,6 +441,10 @@ function apply(ctx: HostContext, config?: PluginConfig): void {
 
             const body = await readBody(req);
 
+            // 试连：保存前独立握手一次，不落盘、不挂载。
+            if (segments.length === 1 && segments[0] === "probe") {
+              return run(res, () => supervisor.probe(body));
+            }
             // 只读来源的条目不能就地编辑，只能复制成本地服务器。
             if (segments.length === 1 && segments[0] === "import") {
               return run(res, () => supervisor.importServer(body));

@@ -29,6 +29,7 @@ import {
   type ServerRecord,
   type Transport,
 } from "./store.js";
+import { probeServer, type ProbeResult } from "./probe.js";
 
 /**
  * MCP 服务器监管器。
@@ -96,6 +97,8 @@ export interface Supervisor {
   remove(id: string): Promise<void>;
   setEnabled(id: string, enabled: boolean): Promise<ServerView>;
   reconnect(id: string): Promise<ServerView>;
+  /** 试连：不落盘、不挂载，只用一条临时连接验证命令/地址并列出工具。 */
+  probe(raw: unknown): Promise<ProbeResult>;
   /** 把只读来源里的一条配置复制成本地服务器；密钥由服务端重新读原文取得。 */
   importServer(raw: unknown): Promise<ServerView>;
   /** 粘贴一段 mcpServers 片段，批量建成本地服务器；逐条报告成功与跳过原因。 */
@@ -520,6 +523,17 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
       if (!record.enabled) throw coded(409, "error.server.disabled", "服务器已停用，请先启用");
       await mount(record);
       return viewOf(record);
+    },
+
+    async probe(raw) {
+      await ready;
+      if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+        throw coded(400, "error.probe.body", "请求体必须是对象");
+      }
+      // 编辑已有服务器时面板只能提交 `***`，真实密钥由这里从盘上的记录补齐。
+      const id = (raw as Record<string, unknown>).id;
+      const previous = typeof id === "string" ? records.find((record) => record.id === id) : undefined;
+      return probeServer(raw, previous);
     },
 
     async importServer(raw) {
