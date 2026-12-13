@@ -35,19 +35,19 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "npm run typecheck && npm run build && node test/build-test.mjs && node test/store.test.mjs && node test/routes.test.mjs && node test/client.test.mjs",
+    "test": "npm run typecheck && npm run build && node test/build-test.mjs && node test/store.test.mjs && node test/compat.test.mjs && node test/routes.test.mjs && node test/upstream.test.mjs && node test/client.test.mjs",
     "prepack": "npm run typecheck && npm run build"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": ">=4.0.1 <5.0.0",
-    "@deepseek-ai/dsh-client-locale": ">=0.2.0-rc.1 <0.3.0-0",
-    "@deepseek-ai/dsh-client-ui-primitives": ">=0.2.0-rc.1 <0.3.0-0",
-    "@deepseek-ai/dsh-client-ui-slots": ">=0.2.0-rc.1 <0.3.0-0",
-    "@deepseek-ai/dsh-host-webserver": ">=0.2.0-rc.1 <0.3.0-0",
-    "@deepseek-ai/dsh-mcp-client": ">=0.2.0-rc.1 <0.3.0-0",
-    "@deepseek-ai/dsh-tools": ">=0.2.0-rc.1 <0.3.0-0",
-    "react": "^18.2.0",
-    "react-dom": "^18.2.0"
+    "@deepseek-ai/dsh-client-locale": ">=0.2.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-client-ui-primitives": ">=0.2.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-client-ui-slots": ">=0.2.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-host-webserver": ">=0.2.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-mcp-client": ">=0.2.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-tools": ">=0.2.0-rc.1 <0.4.0-0",
+    "react": "^18.2.0 || ^19.0.0",
+    "react-dom": "^18.2.0 || ^19.0.0"
   },
   "devDependencies": {
     "@types/node": "22.20.4",
@@ -60,7 +60,7 @@
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0",
-    "dsh": ">=0.2.0-rc.1 <0.3.0-0"
+    "dsh": ">=0.2.0-rc.1 <0.4.0-0"
   },
   "keywords": [
     "deepseek-harness",

@@ -84,6 +84,7 @@ eq(plugin.inject, ["webServer", "tools"], "plugin declares its host dependencies
 eq(routes.length, 1, "apply registers exactly one API route");
 eq(routes[0].kind, "prefix", "route is a prefix route");
 eq(routes[0].path, "/api/dsh-mcp-manager", "route lives under the plugin prefix");
+eq(routes[0].auth, "anonymous", "route opts out of the 0.3 peer-auth default and guards itself");
 eq(disposers.length, 2, "server lifetime and route lifetime are both owned by ctx.effect");
 ok(
   disposers.every((dispose) => typeof dispose === "function"),

@@ -21,7 +21,22 @@ export interface ToolSchema {
 }
 
 export interface ToolsService {
+  /** dsh 0.2.x 的工具表读法。 */
   schemas?: (scope?: unknown) => ToolSchema[];
+  /** dsh 0.3 起取代 `schemas()`；条目本身即含 name/description/parameters。 */
+  getAll?: (scope?: unknown) => readonly ToolSchema[];
+}
+
+/** 0.2.2+ / 0.3 的权威连接状态句柄（只取面板用得到的 `current()`）。 */
+export interface ConnectionStatusHandle {
+  current: () => unknown;
+}
+
+/** `@deepseek-ai/dsh-mcp-client` 0.3 提供的管理器入口。 */
+export interface McpClientHostLike {
+  validate?: (input: unknown, path: readonly string[]) => unknown;
+  mount?: (config: unknown) => { ready?: PromiseLike<unknown>; dispose?: () => unknown };
+  probe?: (config: unknown, options?: { timeoutMs?: number }) => Promise<unknown>;
 }
 
 /** profile 事实（只读）；非 profile 模式下不存在。 */
@@ -47,6 +62,11 @@ export interface HostContext {
       kind: string;
       path: string;
       handler: (req: IncomingMessage, res: ServerResponse) => unknown;
+      /**
+       * dsh 0.3 起路由默认要求已认证 Peer（`'required'`）。本路由自己校验
+       * Host / Origin / 自定义头，因此显式声明 `'anonymous'`；0.2 会忽略该字段。
+       */
+      auth?: "anonymous" | "required" | "deny";
     }) => () => void;
   };
   tools?: ToolsService;

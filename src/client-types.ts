@@ -45,6 +45,8 @@ export interface ServerView {
   enabled: boolean;
   phase: Phase;
   error?: string;
+  /** 非致命提示（重连进度等），与 error 分开显示。 */
+  note?: string;
   toolCount: number;
   command?: string;
   args?: string[];

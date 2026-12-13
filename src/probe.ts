@@ -176,6 +176,45 @@ function prepare(raw: unknown, previous?: ServerRecord): Prepared {
 }
 
 /**
+ * 试连用的占位服务器名。
+ * 上游 `probeServer` / `McpClientHost.probe` 要求配置里有合法 serverName，但试连不注册
+ * 任何东西、也不占用命名空间，所以这里给一个固定占位名即可（名字长度在 32 以内）。
+ */
+export const PROBE_SERVER_NAME = "dsh-mcp-manager-probe";
+
+export interface ProbeInput {
+  /** 交给上游 validate/probe 的配置输入（含占位 serverName）。 */
+  config: Record<string, unknown>;
+  timeoutMs: number;
+  /** 掩码未解析等非致命提示，原样合并进结果。 */
+  warnings: string[];
+}
+
+/**
+ * 归一化试连请求体。
+ *
+ * @param raw      `{ id?, transport, command|url, args?, env?, cwd?, headers?, timeoutMs? }`
+ * @param previous 编辑已有服务器时传入盘上的记录，用于还原 `***` 掩码。
+ */
+export function probeInput(raw: unknown, previous?: ServerRecord): ProbeInput {
+  const prepared = prepare(raw, previous);
+  const config: Record<string, unknown> = {
+    serverName: PROBE_SERVER_NAME,
+    transport: prepared.transport,
+  };
+  if (prepared.transport === "stdio") {
+    config.command = prepared.command;
+    config.args = prepared.args;
+    config.env = prepared.env;
+    if (prepared.cwd !== undefined) config.cwd = prepared.cwd;
+  } else {
+    config.url = prepared.url;
+    config.headers = prepared.headers;
+  }
+  return { config, timeoutMs: prepared.timeoutMs, warnings: prepared.warnings };
+}
+
+/**
  * Windows 上 `.cmd` / `.bat`（npx、uvx、pnpm 等 shim）必须由 cmd.exe 拉起，
  * 否则 spawn 直接 EINVAL；`.exe` 走 shell 反而会破坏参数里的引号与换行。
  * 所以不带扩展名的命令要按 PATH + PATHEXT 还原出真实的文件类型。

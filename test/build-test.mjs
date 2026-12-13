@@ -19,6 +19,7 @@ for (const path of [
   "../src/store.ts",
   "../src/probe.ts",
   "../src/upgrade.ts",
+  "../src/mcp-compat.ts",
   "../src/client.ts",
 ]) {
   try {
@@ -35,6 +36,7 @@ for (const path of [
   "../lib/store.js",
   "../lib/probe.js",
   "../lib/upgrade.js",
+  "../lib/mcp-compat.js",
   "../lib/client.js",
 ]) {
   try {
@@ -96,6 +98,16 @@ const clientSource = await readFile(new URL("../src/client.ts", import.meta.url)
 await ok(clientSource.includes("fetch(resolveApiUrl("), "client resolves its single API exit through resolveApiUrl");
 await ok(!/fetch\(\s*["'`]\/api\//.test(clientSource), "client has no raw root-absolute fetch left");
 await ok(clientSource.includes('"x-dsh-mcp-manager": "1"'), "client sends the mutation marker header");
+await ok(clientSource.includes('"dsmm-row-note"'), "client renders the non-fatal connection note");
+
+// 0.3 是本次适配的目标版本：peer 范围必须同时覆盖 0.2 与 0.3。
+for (const dependency of ["@deepseek-ai/dsh-mcp-client", "@deepseek-ai/dsh-tools"]) {
+  await ok(
+    manifest.peerDependencies?.[dependency]?.includes("<0.4.0-0"),
+    `peer range for ${dependency} covers dsh 0.3`,
+  );
+}
+await ok(manifest.engines?.dsh?.includes("<0.4.0-0"), "engines.dsh covers dsh 0.3");
 
 console.log(`\nbuild: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);

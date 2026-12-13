@@ -760,6 +760,7 @@ function ServerRow(props: {
           : h("div", { className: "dsmm-command" }, server.url)
         : h("div", { className: "dsmm-command" }, `${server.command} ${linesToText(server.args)}`.trim()),
       server.error === undefined ? null : h("div", { className: "dsmm-row-error" }, server.error),
+      server.note === undefined ? null : h("div", { className: "dsmm-row-note" }, server.note),
       server.phase === "exhausted"
         ? h("div", { className: "dsmm-row-note" }, t("status.exhausted.hint"))
         : null,

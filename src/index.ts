@@ -390,6 +390,9 @@ function apply(ctx: HostContext, config?: PluginConfig): void {
       ctx.webServer.register({
         kind: "prefix",
         path: API_PREFIX,
+        // dsh 0.3 起路由默认要求已认证 Peer；本路由自己校验 Host / Origin / 自定义头，
+        // 所以显式匿名，避免面板在 0.3 上被 401/403 挡掉。0.2 会忽略这个字段。
+        auth: "anonymous",
         handler: async (req, res) => {
           const url = new URL(req.url ?? "/", "http://localhost");
           const path = url.pathname.replace(/\/+$/, "");

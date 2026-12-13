@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import type { DiscoveredServer, DiscoveredTransport, SourceGroup, SourceId } from "./client-types.js";
-import type { HostContext, PluginFiber, ToolSchema } from "./host-types.js";
+import type { ConnectionStatusHandle, HostContext, McpClientHostLike, PluginFiber, ToolSchema } from "./host-types.js";
 import {
   parseMcpConfig,
   readAllSources,
@@ -24,12 +24,14 @@ import {
   storePath,
   toMcpConfig,
   writeStore,
+  type CodedError,
   type ReconnectPolicy,
   type ServerInput,
   type ServerRecord,
   type Transport,
 } from "./store.js";
-import { probeServer, type ProbeResult } from "./probe.js";
+import { probeInput, probeServer, type ProbeInput, type ProbeResult } from "./probe.js";
+import { readConnectionStatus, readProbeOutcome, readToolSchemas } from "./mcp-compat.js";
 
 /**
  * MCP 服务器监管器。
@@ -49,6 +51,8 @@ export interface ServerView {
   enabled: boolean;
   phase: Phase;
   error?: string;
+  /** 非致命提示，例如"重连中（第 2/10 次，12 秒后重试）"。 */
+  note?: string;
   toolCount: number;
   command?: string;
   args?: string[];
@@ -117,8 +121,18 @@ const MCP_CLIENT_PACKAGE = "@deepseek-ai/dsh-mcp-client";
 const TOOL_PREFIX = "mcp__";
 
 interface Mounted {
-  fiber: PluginFiber;
+  /** 0.2.x 通过 ctx.plugin() 挂载时拿到的 fiber；走 McpClientHost 时没有。 */
+  fiber?: PluginFiber;
+  /** 激活完成（或失败）的时机；0.3 的宿主在这里给出状态句柄。 */
+  ready: Promise<unknown>;
   dispose: () => Promise<void>;
+  /** 上游权威状态句柄；拿不到时退回 `statuses` 的 resolve/reject 推断。 */
+  status?: () => unknown;
+}
+
+/** 0.3 的 `mount().ready` 解析值就是一个状态句柄。 */
+function isStatusHandle(value: unknown): value is ConnectionStatusHandle {
+  return value !== null && typeof value === "object" && typeof (value as { current?: unknown }).current === "function";
 }
 
 export function createSupervisor(options: SupervisorOptions): Supervisor {
@@ -131,6 +145,8 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
   let storeError: string | undefined;
   let loadError: string | undefined;
   let modulePromise: Promise<unknown> | undefined;
+  /** 0.3 的 McpClientHost：懒创建，一个进程一份。 */
+  let hostPromise: Promise<McpClientHostLike | undefined> | undefined;
   let resolveReady: () => void = () => undefined;
   const ready = new Promise<void>((resolve) => {
     resolveReady = resolve;
@@ -144,12 +160,9 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
     return queued;
   }
 
+  /** 0.2.x 用 schemas()，0.3 用 getAll()；两代差异收在 mcp-compat 里。 */
   function toolSchemas(): ToolSchema[] {
-    try {
-      return ctx.tools?.schemas?.() ?? [];
-    } catch {
-      return [];
-    }
+    return readToolSchemas(ctx.tools);
   }
 
   /** 从 `mcp__<server>__<tool>` 里拆出服务器名与原始工具名。 */
@@ -222,41 +235,204 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
     return modulePromise;
   }
 
+  /**
+   * 0.3 的 `McpClientHost`：管理型插件自己创建，实例跑在它下面。
+   * 宿主已有 `ctx.mcpClientHost`（别的管理器或 mcp-connector 提供）时直接复用，
+   * 免得同一进程注册两份服务。0.2 没有这个类，返回 undefined 走 ctx.plugin()。
+   */
+  async function ensureHost(module: unknown): Promise<McpClientHostLike | undefined> {
+    if (hostPromise !== undefined) return hostPromise;
+    hostPromise = (async () => {
+      const ctor = (module as { McpClientHost?: unknown } | undefined)?.McpClientHost;
+      if (typeof ctor !== "function") return undefined;
+      try {
+        const existing = ctx.get?.("mcpClientHost");
+        if (existing !== null && existing !== undefined) return existing as McpClientHostLike;
+      } catch {
+        // 服务未注册时读取可能抛错，继续自己创建。
+      }
+      try {
+        const create = ctor as new (context: unknown) => unknown;
+        return new create(ctx) as McpClientHostLike;
+      } catch (caught) {
+        // 无法创建时退回 ctx.plugin()，功能仍在，只是拿不到权威状态。
+        log(`[mcp-manager] 无法创建 McpClientHost，回退到 ctx.plugin()：${messageOf(caught)}`);
+        return undefined;
+      }
+    })();
+    hostPromise.catch(() => {
+      hostPromise = undefined;
+    });
+    return hostPromise;
+  }
+
+  /**
+   * 让上游 schema 补齐默认值并做字段级校验：0.3 的 mount() 要求传"已解析"的配置，
+   * 直接塞原始对象会缺 `toolLoading` 等默认字段。
+   */
+  function resolveConfig(
+    module: unknown,
+    host: McpClientHostLike | undefined,
+    input: Record<string, unknown>,
+    serverName: string,
+  ): Record<string, unknown> {
+    const invalid = (caught: unknown) =>
+      coded(400, "error.mount.invalid", `服务器配置未通过校验：${messageOf(caught)}`);
+    if (host !== undefined && typeof host.validate === "function") {
+      try {
+        const value = host.validate(input, [serverName]);
+        if (value !== null && typeof value === "object") return value as Record<string, unknown>;
+      } catch (caught) {
+        throw invalid(caught);
+      }
+    }
+    const schema = (module as { Config?: unknown } | undefined)?.Config;
+    if (typeof schema === "function") {
+      try {
+        const value = (schema as (input: unknown) => unknown)(input);
+        if (value !== null && typeof value === "object") return value as Record<string, unknown>;
+      } catch (caught) {
+        throw invalid(caught);
+      }
+    }
+    return input;
+  }
+
+  /** 0.3 走 `host.mount()`；0.2 仍用 `ctx.plugin()`，并尽量取到状态句柄。 */
+  async function mountInstance(module: unknown, config: Record<string, unknown>): Promise<Mounted> {
+    const host = await ensureHost(module);
+    if (host !== undefined && typeof host.mount === "function") {
+      const instance = host.mount(config);
+      return {
+        ready: Promise.resolve(instance?.ready as PromiseLike<unknown> | undefined),
+        dispose: async () => {
+          try {
+            await instance?.dispose?.();
+          } catch {
+            // 卸载失败不阻塞后续操作。
+          }
+        },
+      };
+    }
+    if (typeof ctx.plugin !== "function") {
+      throw coded(500, "error.mount.unsupported", "宿主没有提供 ctx.plugin，无法动态挂载 MCP 客户端");
+    }
+    const fiber = ctx.plugin(module, config);
+    // 0.2.2 起有权威状态句柄；它要等实例注册后才可取，所以激活完成时再补一次。
+    const statusOf = (module as { connectionStatusOf?: unknown }).connectionStatusOf;
+    let handle: ConnectionStatusHandle | undefined;
+    const attachStatus = (target: unknown): void => {
+      if (handle !== undefined || typeof statusOf !== "function") return;
+      try {
+        const found = (statusOf as (fiber: unknown) => unknown)(target);
+        if (isStatusHandle(found)) handle = found;
+      } catch {
+        // 句柄尚未注册时读取失败，保持无状态。
+      }
+    };
+    const entry: Mounted = {
+      fiber,
+      ready: Promise.resolve(fiber as unknown as PromiseLike<unknown>).then((value) => {
+        attachStatus(value);
+        return value;
+      }),
+      dispose: async () => {
+        try {
+          await fiber.dispose?.();
+        } catch {
+          // 卸载失败不应阻塞后续操作。
+        }
+      },
+      // 0.2.0 没有句柄，读到 undefined 就退回 ready 的 resolve/reject 推断。
+      ...(typeof statusOf === "function" ? { status: () => handle?.current() } : {}),
+    };
+    attachStatus(fiber);
+    return entry;
+  }
+
+  /** 模块加载失败在试连路径上不算错误：还有本地握手兜底。 */
+  async function tryLoadModule(): Promise<unknown | undefined> {
+    try {
+      return await loadModule();
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 上游 probe（0.3 用 host.probe，0.2.2 用独立函数）→ 面板的 ProbeResult。 */
+  async function runUpstreamProbe(
+    module: unknown,
+    host: McpClientHostLike | undefined,
+    config: Record<string, unknown>,
+    input: ProbeInput,
+  ): Promise<ProbeResult | undefined> {
+    const options = { timeoutMs: input.timeoutMs };
+    let outcome: unknown;
+    try {
+      if (host !== undefined && typeof host.probe === "function") {
+        outcome = await host.probe(config, options);
+      } else {
+        const upstream = (module as { probeServer?: unknown }).probeServer;
+        if (typeof upstream !== "function") return undefined;
+        outcome = await (upstream as (ctx: unknown, config: unknown, options: unknown) => Promise<unknown>)(
+          ctx,
+          config,
+          options,
+        );
+      }
+    } catch (caught) {
+      if (typeof (caught as CodedError)?.statusCode === "number") throw caught;
+      throw coded(502, "error.probe.upstream", `试连失败：${messageOf(caught)}`);
+    }
+
+    const result = readProbeOutcome(outcome);
+    if (result === undefined) return undefined;
+    if (!result.ok) {
+      throw coded(502, `error.probe.${result.stage ?? "failed"}`, result.message ?? "试连失败");
+    }
+    const warnings = [...input.warnings];
+    if (result.cleanupError !== undefined) warnings.push(`连接未完全清理：${result.cleanupError}`);
+    return {
+      transport: config.transport === "stdio" ? "stdio" : "streamable-http",
+      latencyMs: result.durationMs,
+      protocolVersion: null,
+      serverName: result.serverInfo.name ?? null,
+      serverVersion: result.serverInfo.version ?? null,
+      instructionsBytes: null,
+      tools: result.toolNames.map((name) => ({ name, description: "" })),
+      hasMore: result.truncated,
+      warnings,
+    };
+  }
+
   async function doMount(record: ServerRecord): Promise<void> {
     // 重连不能抹掉“连上过”的历史，否则无法区分首次失败与重连预算用尽。
     const everReady = statuses.get(record.id)?.everReady === true;
     statuses.set(record.id, { phase: "connecting", ...(everReady ? { everReady: true } : {}) });
-    let fiber: PluginFiber;
+    let entry: Mounted;
     try {
-      if (typeof ctx.plugin !== "function") {
-        throw coded(500, "error.mount.unsupported", "宿主没有提供 ctx.plugin，无法动态挂载 MCP 客户端");
-      }
       const module = await loadModule();
-      fiber = ctx.plugin(module, toMcpConfig(record));
+      const config = resolveConfig(module, await ensureHost(module), toMcpConfig(record), record.serverName);
+      entry = await mountInstance(module, config);
     } catch (caught) {
       statuses.set(record.id, { phase: "error", error: messageOf(caught) });
       return;
     }
 
-    const dispose = async () => {
-      try {
-        await fiber.dispose?.();
-      } catch {
-        // 卸载失败不应阻塞后续操作。
-      }
-    };
-    mounted.set(record.id, { fiber, dispose });
+    mounted.set(record.id, entry);
 
-    void Promise.resolve(fiber as unknown as PromiseLike<unknown>).then(
-      () => {
-        if (mounted.get(record.id)?.fiber !== fiber) return;
+    void entry.ready.then(
+      (value) => {
+        if (mounted.get(record.id) !== entry) return;
+        // 0.3 的 mount().ready 解析值就是一个状态句柄。
+        if (entry.status === undefined && isStatusHandle(value)) entry.status = () => value.current();
         statuses.set(record.id, { phase: "ready", everReady: true });
       },
       (caught: unknown) => {
-        if (mounted.get(record.id)?.fiber !== fiber) return;
+        if (mounted.get(record.id) !== entry) return;
         mounted.delete(record.id);
         statuses.set(record.id, { phase: "error", error: messageOf(caught) });
-        void dispose();
+        void entry.dispose();
       },
     );
   }
@@ -286,15 +462,25 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
   }
 
   function viewOf(record: ServerRecord): ServerView {
-    const status = statuses.get(record.id);
-    const toolCount = toolCounts().get(record.serverName) ?? 0;
-    let phase: Phase = !record.enabled ? "disabled" : status?.phase ?? "disabled";
+    const tracked = statuses.get(record.id);
+    // 0.2.2+ / 0.3 能给出权威状态；没有句柄时退回 ready 的 resolve/reject 推断。
+    let observedValue: unknown;
+    try {
+      observedValue = mounted.get(record.id)?.status?.();
+    } catch {
+      observedValue = undefined;
+    }
+    const observed = readConnectionStatus(observedValue);
+    const toolCount = observed?.toolCount ?? toolCounts().get(record.serverName) ?? 0;
+    let phase: Phase = !record.enabled ? "disabled" : observed?.phase ?? tracked?.phase ?? "disabled";
     // 连上过、现在报错且工具已被注销：上游重连预算大概率用尽，需要人工重连或重启。
-    if (phase === "error" && status?.everReady === true && toolCount === 0) phase = "exhausted";
+    if (phase === "error" && observed === undefined && tracked?.everReady === true && toolCount === 0) phase = "exhausted";
+    const error = observed?.error ?? tracked?.error;
     return {
       ...maskRecord(record),
       phase,
-      ...(status?.error === undefined ? {} : { error: status.error }),
+      ...(error === undefined ? {} : { error }),
+      ...(observed?.note === undefined ? {} : { note: observed.note }),
       toolCount,
       external: false,
       origin: "dsh",
@@ -533,6 +719,17 @@ export function createSupervisor(options: SupervisorOptions): Supervisor {
       // 编辑已有服务器时面板只能提交 `***`，真实密钥由这里从盘上的记录补齐。
       const id = (raw as Record<string, unknown>).id;
       const previous = typeof id === "string" ? records.find((record) => record.id === id) : undefined;
+      const input = probeInput(raw, previous);
+
+      // 优先用上游 probe：与真实挂载同一条路径，能认 ${credential:…} 模板与 OAuth。
+      const module = await tryLoadModule();
+      if (module !== undefined) {
+        const host = await ensureHost(module);
+        const config = resolveConfig(module, host, input.config, String(input.config.serverName));
+        const upstream = await runUpstreamProbe(module, host, config, input);
+        if (upstream !== undefined) return upstream;
+      }
+      // 0.2.0 既没有 host 也没有 probeServer：用本插件自己的握手。
       return probeServer(raw, previous);
     },
 

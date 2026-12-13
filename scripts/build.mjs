@@ -34,6 +34,7 @@ try {
       "src/discovery.ts",
       "src/probe.ts",
       "src/upgrade.ts",
+      "src/mcp-compat.ts",
     ],
     outdir: stagingDirectory,
     outbase: "src",
